@@ -5,14 +5,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from hezar.models.model import Model
-from hezar.preprocessors import Preprocessor
+from hezar.preprocessors import Preprocessor,PreprocessorsContainer
 from omegaconf import OmegaConf
 from torchvision.models import vgg16_bn
 
 from .craft_text_detection_config import CraftTextDetectionConfig
 from .craft_utils import adjust_result_coordinates, get_detection_boxes, polys2boxes
 from .model_outputs import TextDetectionOutput
-
+from typing import Any, List
+import logging
+from collections import OrderedDict
+from typing import Mapping
+logger = logging.getLogger(__name__)
 
 def init_weights(modules):
     for m in modules:
@@ -28,7 +32,7 @@ def init_weights(modules):
             m.bias.data.zero_()
 
 
-class CraftTextDetection(Model):
+class CraftTextDetection(torch.nn.Module):
     """
     CRAFT for text detection. Copied from the original implementation at https://github.com/clovaai/CRAFT-pytorch
     """
@@ -45,6 +49,8 @@ class CraftTextDetection(Model):
         pretrained_model_name_or_path = Path(pretrained_model_name_or_path)
         config = OmegaConf.load(pretrained_model_name_or_path / "model_config.yaml")
         model = cls(config)
+        model.device = device
+        model.to(device)
         state_dict = torch.load(
             pretrained_model_name_or_path / "model.pt",
             map_location=torch.device(device),
@@ -60,8 +66,10 @@ class CraftTextDetection(Model):
         return model
 
     def __init__(self, config: CraftTextDetectionConfig, **kwargs):
-        super(CraftTextDetection, self).__init__(config=config, **kwargs)
-
+        # super(CraftTextDetection, self).__init__(config=config, **kwargs)
+        super().__init__()
+        self.config = config
+        self._preprocessor = None
         """ Base network """
         self.basenet = VGG16BN()
 
@@ -164,6 +172,124 @@ class CraftTextDetection(Model):
             boxes = polys2boxes(polys)
             results.append(TextDetectionOutput(boxes=boxes))
         return results
+
+    @torch.inference_mode()
+    def predict(
+        self,
+        inputs: Any | List[Any],
+        preprocess: bool = True,
+        unpack_forward_inputs: bool = True,
+        post_process: bool = True,
+    ) -> List[Any] | torch.Tensor:
+        # Put model in eval mode
+        self.eval()
+
+        # Preprocessing step
+        model_inputs = self.preprocess(inputs) if preprocess else inputs
+
+        # Map inputs and model to device
+        model_inputs = self._move_inputs_to_device(model_inputs, self.device)
+
+        # Model inference step (forward for regular models and generate for generative models)
+        if isinstance(model_inputs, dict) and unpack_forward_inputs:
+            model_outputs = self(**model_inputs)
+        else:
+            model_outputs = self(model_inputs)
+
+        # Post-processing step
+        processed_outputs = self.post_process(model_outputs) if post_process else model_outputs
+
+        return processed_outputs
+
+    @property
+    def preprocessor(self) -> PreprocessorsContainer:
+        return self._preprocessor
+
+    @preprocessor.setter
+    def preprocessor(self, value: Preprocessor | PreprocessorsContainer | List[Preprocessor]):
+        """
+        A safe setter method for model's preprocessor. Value must be either a Preprocessor, a list of Preprocessors or
+        a PreprocessorsContainer instance.
+        """
+        if isinstance(value, Preprocessor):
+            preprocessor = PreprocessorsContainer()
+            preprocessor[value.config.name] = value
+        elif isinstance(value, Mapping):
+            preprocessor = PreprocessorsContainer(**value)
+        elif isinstance(value, list):
+            preprocessor = PreprocessorsContainer(**{p.config.name: p for p in value})
+        elif value is None:
+            preprocessor = None
+        else:
+            raise ValueError(
+                f"Preprocessor value must be a `Preprocessor` "
+                f"or a list of Preprocessor objects"
+                f"or `PreprocessorContainer` instance not `{type(value)}`!"
+            )
+        self._preprocessor = preprocessor
+
+    @staticmethod
+    def _move_inputs_to_device(inputs, device):
+        """
+        Move all input tensors in the inputs to the device
+
+        Args:
+            inputs: A torch.Tensor or a batch dict that contains tensors in its values
+            device: A torch compatible device
+
+        Returns:
+            Same inputs moved to the device
+        """
+        if isinstance(inputs, torch.Tensor):
+            inputs = inputs.to(device)
+        elif isinstance(inputs, Mapping):
+            inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+        else:
+            raise ValueError(
+                f"Cannot move inputs of type `{type(inputs)}` to `{device}`. "
+                f"Inputs data type must be either `torch.Tensor` or a mapping object like `dict`!"
+            )
+        return inputs
+
+    def load_state_dict(self, state_dict: Mapping[str, Any], **kwargs):
+        """
+        Flexibly load the state dict to the model.
+
+        Any incompatible or missing key is ignored and other layer weights are
+        loaded. In that case a warning with additional info is raised.
+
+        Args:
+            state_dict: Model state dict
+        """
+        # if len(self.skip_keys_on_load):
+        #     for key in self.skip_keys_on_load:
+        #         if key in state_dict:
+        #             state_dict.pop(key, None)  # noqa
+        try:
+            super().load_state_dict(state_dict, strict=True)
+        except RuntimeError:
+            compatible_state_dict = OrderedDict()
+            src_state_dict = self.state_dict()
+
+            incompatible_keys = []
+
+            for (src_key, src_weight), (trg_key, trg_weight) in zip(src_state_dict.items(), state_dict.items()):
+                if src_weight.shape == trg_weight.shape:
+                    compatible_state_dict[src_key] = trg_weight
+                else:
+                    # put the source key and weight if trg weight is incompatible
+                    compatible_state_dict[src_key] = src_weight
+                    incompatible_keys.append(src_key)
+
+            missing_keys, _ = super().load_state_dict(compatible_state_dict, strict=False)
+            if len(missing_keys) or len(incompatible_keys):
+                logger.warning(
+                    "Partially loading the weights as the model architecture and the given state dict are "
+                    "incompatible! \nIgnore this warning in case you plan on fine-tuning this model\n"
+                    f"Incompatible keys: {incompatible_keys}\n"
+                    f"Missing keys: {missing_keys}\n"
+                )
+
 
 
 class VGG16BN(nn.Module):
