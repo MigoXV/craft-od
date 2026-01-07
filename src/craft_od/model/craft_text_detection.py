@@ -1,22 +1,21 @@
-from collections import namedtuple
+import logging
+from collections import OrderedDict, namedtuple
 from pathlib import Path
+from typing import Any, List, Mapping
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from hezar.models.model import Model
-from hezar.preprocessors import Preprocessor,PreprocessorsContainer
+from hezar.preprocessors import Preprocessor, PreprocessorsContainer
 from omegaconf import OmegaConf
 from torchvision.models import vgg16_bn
 
 from .craft_text_detection_config import CraftTextDetectionConfig
 from .craft_utils import adjust_result_coordinates, get_detection_boxes, polys2boxes
 from .model_outputs import TextDetectionOutput
-from typing import Any, List
-import logging
-from collections import OrderedDict
-from typing import Mapping
+
 logger = logging.getLogger(__name__)
+
 
 def init_weights(modules):
     for m in modules:
@@ -45,7 +44,7 @@ class CraftTextDetection(torch.nn.Module):
         load_preprocessor: bool = True,
         cache_dir: str = None,
         **kwargs,
-    ) -> "Model":
+    ) -> "CraftTextDetection":
         pretrained_model_name_or_path = Path(pretrained_model_name_or_path)
         config = OmegaConf.load(pretrained_model_name_or_path / "model_config.yaml")
         model = cls(config)
@@ -197,7 +196,9 @@ class CraftTextDetection(torch.nn.Module):
             model_outputs = self(model_inputs)
 
         # Post-processing step
-        processed_outputs = self.post_process(model_outputs) if post_process else model_outputs
+        processed_outputs = (
+            self.post_process(model_outputs) if post_process else model_outputs
+        )
 
         return processed_outputs
 
@@ -206,7 +207,9 @@ class CraftTextDetection(torch.nn.Module):
         return self._preprocessor
 
     @preprocessor.setter
-    def preprocessor(self, value: Preprocessor | PreprocessorsContainer | List[Preprocessor]):
+    def preprocessor(
+        self, value: Preprocessor | PreprocessorsContainer | List[Preprocessor]
+    ):
         """
         A safe setter method for model's preprocessor. Value must be either a Preprocessor, a list of Preprocessors or
         a PreprocessorsContainer instance.
@@ -243,7 +246,10 @@ class CraftTextDetection(torch.nn.Module):
         if isinstance(inputs, torch.Tensor):
             inputs = inputs.to(device)
         elif isinstance(inputs, Mapping):
-            inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in inputs.items()}
+            inputs = {
+                k: v.to(device) if isinstance(v, torch.Tensor) else v
+                for k, v in inputs.items()
+            }
         else:
             raise ValueError(
                 f"Cannot move inputs of type `{type(inputs)}` to `{device}`. "
@@ -273,7 +279,9 @@ class CraftTextDetection(torch.nn.Module):
 
             incompatible_keys = []
 
-            for (src_key, src_weight), (trg_key, trg_weight) in zip(src_state_dict.items(), state_dict.items()):
+            for (src_key, src_weight), (trg_key, trg_weight) in zip(
+                src_state_dict.items(), state_dict.items()
+            ):
                 if src_weight.shape == trg_weight.shape:
                     compatible_state_dict[src_key] = trg_weight
                 else:
@@ -281,7 +289,9 @@ class CraftTextDetection(torch.nn.Module):
                     compatible_state_dict[src_key] = src_weight
                     incompatible_keys.append(src_key)
 
-            missing_keys, _ = super().load_state_dict(compatible_state_dict, strict=False)
+            missing_keys, _ = super().load_state_dict(
+                compatible_state_dict, strict=False
+            )
             if len(missing_keys) or len(incompatible_keys):
                 logger.warning(
                     "Partially loading the weights as the model architecture and the given state dict are "
@@ -289,7 +299,6 @@ class CraftTextDetection(torch.nn.Module):
                     f"Incompatible keys: {incompatible_keys}\n"
                     f"Missing keys: {missing_keys}\n"
                 )
-
 
 
 class VGG16BN(nn.Module):
